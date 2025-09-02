@@ -1,12 +1,40 @@
 import requests
 import pandas as pd
 import time
+import  re
+import random
+import json
+
 
 """
 以下信息都是通过东方财富网获取的，
 URL：https://emweb.securities.eastmoney.com/pc_hsf10/pages/index.html?type=web&code=SH600176&color=b#/cwfx
 以上是以600176为例的获取财务数据
 """
+
+def parse_capital(val, hk_rate=0.92, usd_rate=7.25):
+    """
+    解析资金金额字符串，转换为数字。单位：人民币元
+    hk_rate: 港元汇率，默认0.92
+    usd_rate: 美元汇率，默认7.25
+    """
+    if pd.isna(val):
+        return None
+    num = float(re.findall(r"[\d\.]+", val)[0])
+    if "亿元" in val:
+        return round(num*1e8, 2)
+    elif "万元" in val:
+        return round(num * 1e4, 2)
+    elif "亿港元" in val:
+        return round(num * hk_rate*1e8, 2)
+    elif "万港元" in val:
+        return round(num * 1e4 * hk_rate, 2)
+    elif "亿美元" in val:
+        return round(num * usd_rate*1e8, 2)
+    elif "万美元" in val:
+        return round(num * 1e4 * usd_rate, 2)
+    else:
+        return None
 
 def encode(code: str):
     if code.startswith(("6","900")):
@@ -18,6 +46,81 @@ def encode(code: str):
     else:
         raise ValueError("Invalid stock code")
     return code
+
+def 日K线(code: str, fqt: str = '1',cn = True,指数 = False,recent_days = '10000'):
+    """
+    获取指定股票的K线数据并返回DataFrame
+    :param code: 股票代码（如 '000333'），当指数为True时，请传入指数代码（如 '1.000001'）
+    :param fqt: 复权选项（'0'-不复权，'1'-前复权，'2'-后复权）
+    :return: pandas.DataFrame
+    :cn: 是否返回中文列名
+    :指数: 指数切换选项，如果为True，输入指数代码返回指数数据
+    :recent_days: 获取最近多少天的数据,默认值10000，基本上可以获取在多数股票的全部数据
+    返回值为DataFrame
+    """
+    if not 指数:
+        prefix_map = {
+                ('0', '3', '2'): '0.',
+                ('6', '900'): '1.',
+                ('4', '8', '92'): '0.',
+            }
+
+        # 遍历前缀映射表，匹配股票代码的前缀
+        for prefixes, prefix in prefix_map.items():
+            if code.startswith(prefixes):
+                secid = f"{prefix}{code}"
+    else:
+        """
+        加前缀，上证相关加1.， 深证相关加0.，中证相关加2.
+        详情参照如下链接：
+        https://quote.eastmoney.com/center/gridlist.html#index_sh
+        """
+        prefix_map = {
+            ('0', '8'):'1.',
+            ('3','987','480'):'0.',
+            ('93','H','CE'):'2.'
+        }
+        # 遍历前缀映射表，匹配股票代码的前缀
+        for prefixes, prefix in prefix_map.items():
+            if code.startswith(prefixes):
+                secid = f"{prefix}{code}"
+    url = "http://54.push2his.eastmoney.com/api/qt/stock/kline/get"
+    params = {
+        # 'cb': 'jQuery3510849079491566346_1753516649858',
+        'secid': secid,
+        'ut': 'fa5fd1943c7b386f172d6893dbfba10b',
+        'fields1': 'f1,f2,f3,f4,f5,f6',
+        'fields2': 'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61',
+        'klt': '101',
+        'fqt': fqt,
+        'beg': '0',
+        'end': '20500101',
+        'lmt': recent_days,
+    }
+
+    response = requests.get(url, params=params)
+    data = response.json()
+    result = data['data']['klines']
+
+    columns = [
+        "日期", "开盘价", "收盘价", "最高价", "最低价", "成交量", "成交额",
+        "振幅(%)", "涨跌幅(%)", "涨跌", "换手率(%)"
+    ]
+    columns_E =[
+        'date','open', 'close', 'high', 'low', 'volume', 'amount',
+        "amplitude", "change_percent", "change", "turnover_rate"
+    ]
+    data_list = [item.split(',') for item in result]
+    if cn:
+        df = pd.DataFrame(data_list, columns=columns)
+        for col in columns[1:]:
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+    else:
+        df = pd.DataFrame(data_list, columns=columns_E)
+        for col in columns_E[1:]:
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+    
+    return df
 
 def 个股发行信息(code: str):
     """
@@ -74,6 +177,7 @@ def 个股发行信息(code: str):
             if result_data:
                 df = pd.DataFrame(result_data)
                 cols_map = {
+                    'SECURITY_CODE': "股票代码",
                     "STR_BAOJIAN": "保荐机构",
                     "STR_ZHUCHENGXIAO": "主承销商",
                     "FOUND_DATE": "成立日期",
@@ -106,6 +210,37 @@ def 个股发行信息(code: str):
     except Exception as e:
         print(f"发生异常: {e}")
         return pd.DataFrame()
+
+def 获取行业类型(code: str) -> str:
+    """
+    根据股票代码获取其所属行业类型（保险、银行、证券等）
+
+    参数：
+        code (str): 股票代码，例如 "600000"
+
+    返回：
+        str: 行业类型，如 '保险', '银行', '证券' 等
+    """
+    df = 个股基本信息(code)
+    if not df.empty:
+        industry = df['所属东财行业'].iloc[0]  # 取第一行数据
+
+        # 判断字符串中是否包含关键词
+        
+        if '证券' in industry:
+            return '证券'
+        elif '保险' in industry:
+            return '保险'
+        elif '其他非银行金融' in industry:
+            return '其他非银行金融'
+        elif '银行' in industry:
+            return '银行'
+        else:
+            # 默认返回最后一个部分，去除空格
+            parts = industry.split('-')
+            return parts[-1].strip()
+    else:
+        raise ValueError(f"无法获取 {code} 的行业信息")
 
 def 个股基本信息(code: str):
     """
@@ -377,7 +512,7 @@ def 主要财务指标(code: str) -> pd.DataFrame:
             'PER_EBIT': '人均息税前利润',
             'STAFF_NUM': '员工人数',
             'AVG_TOI': '人均营业总收入',
-            'AVG_NET_PROFIT': '人均净利润',
+            'AVG_NET_PROFIT': '人均净利润', 
             'PREPAID_ACCOUNTS_RATIO': '预付账款占比',
             'ACCOUNTS_PAYABLE_TR': '应付账款周转率',
             'FIXED_ASSET_TR': '固定资产周转率',
@@ -438,8 +573,21 @@ def 利润表_单季(code: str, report_dates: list = None, page_size: int = 300)
     返回:
         pd.DataFrame: 主要业务构成数据，失败返回空DataFrame
     """
+    # 动态获取行业类型
+    industry_type = 获取行业类型(code)
+
+    # 构造 type 和 sty 的前缀
+    report_prefix = {
+        '保险': 'I',
+        '银行': 'B',
+        '证券': 'S',
+        '其他非银行金融':'S',
+    }.get(industry_type, 'G')  # 默认为G
+
     code = encode(code)
     base_url = "https://datacenter.eastmoney.com/securities/api/data/get"
+
+    
 
     if report_dates is None:
         #下载全部数据
@@ -452,8 +600,8 @@ def 利润表_单季(code: str, report_dates: list = None, page_size: int = 300)
         filter_str = f'(SECUCODE="{code}")(REPORT_DATE in ({report_dates_str}))'
 
     params = {
-        "type": "RPT_F10_FINANCE_GINCOMEQC",
-        "sty": "PC_F10_GINCOMEQC",
+        "type": f"RPT_F10_FINANCE_{report_prefix}INCOMEQC",
+        "sty": f"PC_F10_{report_prefix}INCOMEQC",
         "filter": filter_str,
         "p": 1,
         "ps": page_size,
@@ -566,14 +714,14 @@ def 利润表_单季(code: str, report_dates: list = None, page_size: int = 300)
         "EXCHANGE_INCOME_QOQ": "汇兑收益环比",
         "NET_EXPOSURE_INCOME": "净敞口套期收益",
         "NET_EXPOSURE_INCOME_QOQ": "净敞口套期收益环比",
-        "FAIRVALUE_CHANGE_INCOME": "公允价值变动收益",
-        "FAIRVALUE_CHANGE_INCOME_QOQ": "公允价值变动收益环比",
+        "FAIRVALUE_CHANGE_INCOME": "公允价值变动损益",
+        "FAIRVALUE_CHANGE_INCOME_QOQ": "公允价值变动损益环比",
         "ASSET_DISPOSAL_INCOME": "资产处置收益",
         "ASSET_DISPOSAL_INCOME_QOQ": "资产处置收益环比",
-        "CREDIT_IMPAIRMENT_INCOME": "信用减值收益",
-        "CREDIT_IMPAIRMENT_INCOME_QOQ": "信用减值收益环比",
-        "ASSET_IMPAIRMENT_INCOME": "资产减值收益",
-        "ASSET_IMPAIRMENT_INCOME_QOQ": "资产减值收益环比",
+        "CREDIT_IMPAIRMENT_INCOME": "信用减值损失新",
+        "CREDIT_IMPAIRMENT_INCOME_QOQ": "信用减值损失新环比",
+        "ASSET_IMPAIRMENT_INCOME": "资产减值损失新",
+        "ASSET_IMPAIRMENT_INCOME_QOQ": "资产减值损失新环比",
         "OPERATE_PROFIT": "营业利润",
         "OPERATE_PROFIT_QOQ": "营业利润环比",
         "NONBUSINESS_INCOME": "非经常性损益-营业外收入",
@@ -586,8 +734,8 @@ def 利润表_单季(code: str, report_dates: list = None, page_size: int = 300)
         "NONCURRENT_DISPOSAL_LOSS_QOQ": "非流动资产处置损失环比",
         "OPERATE_PROFIT_OTHER": "其他调整项-营业利润",
         "OPERATE_PROFIT_OTHER_QOQ": "其他调整项-营业利润环比",
-        "OPERATE_PROFIT_BALANCE": "营业利润余额",
-        "OPERATE_PROFIT_BALANCE_QOQ": "营业利润余额环比",
+        "OPERATE_PROFIT_BALANCE": "营业利润平衡项目",
+        "OPERATE_PROFIT_BALANCE_QOQ": "营业利润平衡项目环比",
         "TOTAL_PROFIT": "利润总额",
         "TOTAL_PROFIT_QOQ": "利润总额环比",
         "EFFECT_TP_OTHER": "其他影响利润总额项目",
@@ -722,17 +870,17 @@ def 利润表_单季(code: str, report_dates: list = None, page_size: int = 300)
         "ACF_END_INCOME_YOY": "以公允价值计量且变动计入当期损益的金融资产到期收益同比",
         "EXCHANGE_INCOME_YOY": "汇兑收益同比",
         "NET_EXPOSURE_INCOME_YOY": "净敞口套期收益同比",
-        "FAIRVALUE_CHANGE_INCOME_YOY": "公允价值变动收益同比",
+        "FAIRVALUE_CHANGE_INCOME_YOY": "公允价值变动损益同比",
         "ASSET_DISPOSAL_INCOME_YOY": "资产处置收益同比",
-        "CREDIT_IMPAIRMENT_INCOME_YOY": "信用减值收益同比",
-        "ASSET_IMPAIRMENT_INCOME_YOY": "资产减值收益同比",
+        "CREDIT_IMPAIRMENT_INCOME_YOY": "信用减值损失新同比",
+        "ASSET_IMPAIRMENT_INCOME_YOY": "资产减值损失新同比",
         "OPERATE_PROFIT_YOY": "营业利润同比",
         "NONBUSINESS_INCOME_YOY": "非经常性损益-营业外收入同比",
         "NONCURRENT_DISPOSAL_INCOME_YOY": "非流动资产处置利得同比",
         "NONBUSINESS_EXPENSE_YOY": "非经常性损益-营业外支出同比",
         "NONCURRENT_DISPOSAL_LOSS_YOY": "非流动资产处置损失同比",
         "OPERATE_PROFIT_OTHER_YOY": "其他调整项-营业利润同比",
-        "OPERATE_PROFIT_BALANCE_YOY": "营业利润余额同比",
+        "OPERATE_PROFIT_BALANCE_YOY": "营业利润平衡项目同比",
         "TOTAL_PROFIT_YOY": "利润总额同比",
         "EFFECT_TP_OTHER_YOY": "其他影响利润总额项目同比",
         "TOTAL_PROFIT_BALANCE_YOY": "利润总额余额同比",
@@ -782,7 +930,113 @@ def 利润表_单季(code: str, report_dates: list = None, page_size: int = 300)
         "TCI_BALANCE_YOY": "综合收益余额同比",
         "PRECOMBINE_PROFIT_YOY": "合并前利润同比",
         "PRECOMBINE_TCI_YOY": "合并前综合收益同比",
-        "DEDUCT_PARENT_NETPROFIT_YOY": "扣除非经常性损益后的净利润同比"
+        "DEDUCT_PARENT_NETPROFIT_YOY": "扣除非经常性损益后的净利润同比",
+        "INTEREST_NI": "利息净收入",
+        "FEE_COMMISSION_NI": "手续费及佣金净收入",
+        "OPERATE_INCOME_OTHER": "其他营业收入",
+        "OPERATE_INCOME_BALANCE": "营业总收入平衡项目",
+        "OPERATE_EXPENSE": "营业支出",
+        "BUSINESS_MANAGE_EXPENSE": "管理费用",
+        "OPERATE_EXPENSE_OTHER": "其他营业支出",
+        "OPERATE_EXPENSE_BALANCE": "营业总支出平衡项目",
+        "INTEREST_NI_QOQ": "利息净收入环比",
+        "FEE_COMMISSION_NI_QOQ": "手续费及佣金净收入环比",
+        "OPERATE_INCOME_OTHER_QOQ": "其他营业收入环比",
+        "OPERATE_INCOME_BALANCE_QOQ": "营业总收入平衡项目环比",
+        "OPERATE_EXPENSE_QOQ": "营业支出环比",
+        "BUSINESS_MANAGE_EXPENSE_QOQ": "管理费用环比",
+        "OPERATE_EXPENSE_OTHER_QOQ": "其他营业支出环比",
+        "OPERATE_EXPENSE_BALANCE_QOQ": "营业总支出平衡项目环比",
+        "INTEREST_NI_YOY": "利息净收入同比",
+        "FEE_COMMISSION_NI_YOY": "手续费及佣金净收入同比",
+        "OPERATE_INCOME_OTHER_YOY": "其他营业收入同比",
+        "OPERATE_INCOME_BALANCE_YOY": "营业总收入平衡项目同比",
+        "OPERATE_EXPENSE_YOY": "营业支出同比",
+        "BUSINESS_MANAGE_EXPENSE_YOY": "管理费用同比",
+        "OPERATE_EXPENSE_OTHER_YOY": "其他营业支出同比",
+        "OPERATE_EXPENSE_BALANCE_YOY": "营业总支出平衡项目同比",
+        "INSURANCE_INCOME": "已赚保费",
+        "INSURANCE_INCOME_QOQ": "已赚保费环比",
+        "REINSURE_INCOME": "再保险收入",
+        "REINSURE_INCOME_QOQ": "再保险收入环比",
+        "REINSURE_PREMIUM": "分保保费",
+        "REINSURE_PREMIUM_QOQ": "分保保费环比",
+        "EXTRACT_UNEXPIRE_RESERVE": "提取未到期责任准备金",
+        "EXTRACT_UNEXPIRE_RESERVE_QOQ": "提取未到期责任准备金环比",
+        "EARNED_PREMIUM_BALANCE": "已赚保费平衡项目",
+        "EARNED_PREMIUM_BALANCE_QOQ": "已赚保费平衡项目环比",
+        "BANK_INTEREST_NI": "银行利息净收入",
+        "BANK_INTEREST_NI_QOQ": "银行利息净收入环比",
+        "BANK_INTEREST_INCOME": "银行利息收入",
+        "BANK_INTEREST_INCOME_QOQ": "银行利息收入环比",
+        "BANK_INTEREST_EXPENSE": "银行利息支出",
+        "BANK_INTEREST_EXPENSE_QOQ": "银行利息支出环比",
+        "UNINSURANCE_CNI": "非保险业务净收入",
+        "UNINSURANCE_CNI_QOQ": "非保险业务净收入环比",
+        "UNINSURANCE_CI": "非保险业务收入",
+        "UNINSURANCE_CI_QOQ": "非保险业务收入环比",
+        "UNINSURANCE_CE": "非保险业务支出",
+        "UNINSURANCE_CE_QOQ": "非保险业务支出环比",
+        "FAIRVALUE_CHANGE": "公允价值变动损益",
+        "FAIRVALUE_CHANGE_QOQ": "公允价值变动损益环比",
+        "COMPENSATE_EXPENSE": "赔付支出",
+        "COMPENSATE_EXPENSE_QOQ": "赔付支出环比",
+        "AMORTIZE_COMPENSATE_EXPENSE": "摊回赔付支出",
+        "AMORTIZE_COMPENSATE_EXPENSE_QOQ": "摊回赔付支出环比",
+        "EXTRACT_INSURANCE_RESERVE": "提取保险责任准备金",
+        "EXTRACT_INSURANCE_RESERVE_QOQ": "提取保险责任准备金环比",
+        "AMORTIZE_INSURANCE_RESERVE": "摊回保险责任准备金",
+        "AMORTIZE_INSURANCE_RESERVE_QOQ": "摊回保险责任准备金环比",
+        "AMORTIZE_REINSURE_EXPENSE": "摊回分保费用",
+        "AMORTIZE_REINSURE_EXPENSE_QOQ": "摊回分保费用环比",
+        "FAIRVALUE_CHANGE_YOY": "公允价值变动损益同比",
+        "INSURANCE_INCOME_YOY": "已赚保费同比",
+        "REINSURE_INCOME_YOY": "再保险收入同比",
+        "REINSURE_PREMIUM_YOY": "分保保费同比",
+        "EXTRACT_UNEXPIRE_RESERVE_YOY": "提取未到期责任准备金同比",
+        "EARNED_PREMIUM_BALANCE_YOY": "已赚保费平衡项目同比",
+        "BANK_INTEREST_NI_YOY": "银行利息净收入同比",
+        "BANK_INTEREST_INCOME_YOY": "银行利息收入同比",
+        "BANK_INTEREST_EXPENSE_YOY": "银行利息支出同比",
+        "UNINSURANCE_CNI_YOY": "非保险业务净收入同比",
+        "UNINSURANCE_CI_YOY": "非保险业务收入同比",
+        "UNINSURANCE_CE_YOY": "非保险业务支出同比",
+        "COMPENSATE_EXPENSE_YOY": "赔付支出同比",
+        "AMORTIZE_COMPENSATE_EXPENSE_YOY": "摊回赔付支出同比",
+        "EXTRACT_INSURANCE_RESERVE_YOY": "提取保险责任准备金同比",
+        "AMORTIZE_INSURANCE_RESERVE_YOY": "摊回保险责任准备金同比",
+        "AMORTIZE_REINSURE_EXPENSE_YOY": "摊回分保费用同比",
+        "AGENT_SECURITY_NI": "代理证券业务净收入",
+        "SECURITY_UNDERWRITE_NI": "证券承销业务净收入",
+        "ASSET_MANAGE_NI": "资产管理业务净收入",
+        "FINANCE_ADVISER_NI": "财务顾问业务净收入",
+        "RECOMMEND_NI": "推荐业务净收入",
+        "FUND_MANAGE_NI": "基金管理业务净收入",
+        "FUND_SALE_NI": "基金销售业务净收入",
+        "BROKER_NI": "经纪业务净收入",
+        "COMMISSION_NI_OTHER": "其他手续费及佣金净收入",
+        
+        "AGENT_SECURITY_NI_QOQ": "代理证券业务净收入环比",
+        "SECURITY_UNDERWRITE_NI_QOQ": "证券承销业务净收入环比",
+        "ASSET_MANAGE_NI_QOQ": "资产管理业务净收入环比",
+        "FINANCE_ADVISER_NI_QOQ": "财务顾问业务净收入环比",
+        "RECOMMEND_NI_QOQ": "推荐业务净收入环比",
+        "FUND_MANAGE_NI_QOQ": "基金管理业务净收入环比",
+        "FUND_SALE_NI_QOQ": "基金销售业务净收入环比",
+        "BROKER_NI_QOQ": "经纪业务净收入环比",
+        "COMMISSION_NI_OTHER_QOQ": "其他手续费及佣金净收入环比",
+        
+        "AGENT_SECURITY_NI_YOY": "代理证券业务净收入同比",
+        "SECURITY_UNDERWRITE_NI_YOY": "证券承销业务净收入同比",
+        "ASSET_MANAGE_NI_YOY": "资产管理业务净收入同比",
+        "FINANCE_ADVISER_NI_YOY": "财务顾问业务净收入同比",
+        "RECOMMEND_NI_YOY": "推荐业务净收入同比",
+        "FUND_MANAGE_NI_YOY": "基金管理业务净收入同比",
+        "FUND_SALE_NI_YOY": "基金销售业务净收入同比",
+        "BROKER_NI_YOY": "经纪业务净收入同比",
+        "COMMISSION_NI_OTHER_YOY": "其他手续费及佣金净收入同比"
+
+
     }
 
     try:
@@ -810,6 +1064,17 @@ def 利润表(code: str, report_dates: list = None, page_size: int = 200) -> pd.
     返回:
         pd.DataFrame: 利润表数据，失败返回空DataFrame
     """
+    # 动态获取行业类型
+    industry_type = 获取行业类型(code)
+
+    # 构造 type 和 sty 的前缀
+    report_prefix = {
+        '保险': 'I',
+        '银行': 'B',
+        '证券': 'S',
+        '其他非银行金融':'S',
+    }.get(industry_type, 'G')  # 默认为G
+
     code = encode(code)
     base_url = "https://datacenter.eastmoney.com/securities/api/data/get"
 
@@ -820,9 +1085,10 @@ def 利润表(code: str, report_dates: list = None, page_size: int = 200) -> pd.
         report_dates_str = ",".join([f"'{d}'" for d in report_dates])
         filter_str = f'(SECUCODE="{code}")(REPORT_DATE in ({report_dates_str}))'
 
+
     params = {
-        "type": "RPT_F10_FINANCE_GINCOME",
-        "sty": "APP_F10_GINCOME",
+        "type": f"RPT_F10_FINANCE_{report_prefix}INCOME",
+        "sty": f"APP_F10_{report_prefix}INCOME",
         "filter": filter_str,
         "p": 1,
         "ps": page_size,
@@ -921,8 +1187,8 @@ def 利润表(code: str, report_dates: list = None, page_size: int = 200) -> pd.
             'CREDIT_IMPAIRMENT_LOSS_YOY': '信用减值损失同比',
             'TOC_OTHER': '其他营业支出',
             'TOC_OTHER_YOY': '其他营业支出同比',
-            'FAIRVALUE_CHANGE_INCOME': '公允价值变动收益',
-            'FAIRVALUE_CHANGE_INCOME_YOY': '公允价值变动收益同比',
+            'FAIRVALUE_CHANGE_INCOME': '公允价值变动损益',
+            'FAIRVALUE_CHANGE_INCOME_YOY': '公允价值变动损益同比',
             'INVEST_INCOME': '投资收益',
             'INVEST_INCOME_YOY': '投资收益同比',
             'INVEST_JOINT_INCOME': '联营及合营收益',
@@ -933,10 +1199,10 @@ def 利润表(code: str, report_dates: list = None, page_size: int = 200) -> pd.
             'EXCHANGE_INCOME_YOY': '汇兑收益同比',
             'ASSET_DISPOSAL_INCOME': '资产处置收益',
             'ASSET_DISPOSAL_INCOME_YOY': '资产处置收益同比',
-            'ASSET_IMPAIRMENT_INCOME': '资产减值收益',
-            'ASSET_IMPAIRMENT_INCOME_YOY': '资产减值收益同比',
-            'CREDIT_IMPAIRMENT_INCOME': '信用减值收益',
-            'CREDIT_IMPAIRMENT_INCOME_YOY': '信用减值收益同比',
+            'ASSET_IMPAIRMENT_INCOME': '资产减值损失新',
+            'ASSET_IMPAIRMENT_INCOME_YOY': '资产减值损失新同比',
+            'CREDIT_IMPAIRMENT_INCOME': '信用减值损失新',
+            'CREDIT_IMPAIRMENT_INCOME_YOY': '信用减值损失新同比',
             'OTHER_INCOME': '其他收益',
             'OTHER_INCOME_YOY': '其他收益同比',
             'OPERATE_PROFIT_OTHER': '营业利润—其他',
@@ -1055,7 +1321,60 @@ def 利润表(code: str, report_dates: list = None, page_size: int = 200) -> pd.
             'TCI_BALANCE_YOY': '综合收益余额同比',
             'ACF_END_INCOME': '终止确认投资收益',
             'ACF_END_INCOME_YOY': '终止确认投资收益同比',
-            'OPINION_TYPE': '审计意见类型'
+            'OPINION_TYPE': '审计意见类型',
+            "INTEREST_NI": "利息收入",
+            "INTEREST_NI_YOY": "利息收入同比",
+            "FEE_COMMISSION_NI": "手续费及佣金收入",
+            "FEE_COMMISSION_NI_YOY": "手续费及佣金收入同比",
+            "OPERATE_INCOME_OTHER": "其他业务收入",
+            "OPERATE_INCOME_OTHER_YOY": "其他业务收入同比",
+            "OPERATE_INCOME_BALANCE": "营业利润—其他",
+            "OPERATE_INCOME_BALANCE_YOY": "营业利润—其他同比",
+            "OPERATE_EXPENSE": "营业费用",
+            "OPERATE_EXPENSE_YOY": "营业费用同比",
+            "BUSINESS_MANAGE_EXPENSE": "营业管理费用",
+            "BUSINESS_MANAGE_EXPENSE_YOY": "营业管理费用同比",
+            "OPERATE_EXPENSE_OTHER": "其他业务成本",
+            "OPERATE_EXPENSE_OTHER_YOY": "其他业务成本同比",
+            "OPERATE_EXPENSE_BALANCE": "影响营业利润的其他余额",
+            "OPERATE_EXPENSE_BALANCE_YOY": "影响营业利润的其他余额同比",
+            "OSOPINION_TYPE": "审计意见类型",
+            "INSURANCE_INCOME": "已赚保费",
+            "REINSURE_INCOME": "分入保费收入",
+            "REINSURE_PREMIUM": "分出保费",
+            "EXTRACT_UNEXPIRE_RESERVE": "提取未到期责任准备金",
+            "EARNED_PREMIUM_BALANCE": "已赚保费余额",
+            "BANK_INTEREST_NI": "银行净利息收入",
+            "BANK_INTEREST_INCOME": "银行利息收入",
+            "BANK_INTEREST_EXPENSE": "银行利息支出",
+            "UNINSURANCE_CNI": "非保险业务净收入",
+            "UNINSURANCE_CI": "非保险业务收入",
+            "UNINSURANCE_CE": "非保险业务支出",
+            "FAIRVALUE_CHANGE": "公允价值变动损益",
+            "COMPENSATE_EXPENSE": "赔付支出",
+            "AMORTIZE_COMPENSATE_EXPENSE": "摊回赔付支出",
+            "EXTRACT_INSURANCE_RESERVE": "提取保险责任准备金",
+            "AMORTIZE_INSURANCE_RESERVE": "摊回保险责任准备金",
+            "AMORTIZE_REINSURE_EXPENSE": "摊回分保费用",
+            "INSURANCE_INCOME_YOY": "已赚保费同比",
+            "REINSURE_INCOME_YOY": "分入保费收入同比",
+            "REINSURE_PREMIUM_YOY": "分出保费同比",
+            "EXTRACT_UNEXPIRE_RESERVE_YOY": "提取未到期责任准备金同比",
+            "EARNED_PREMIUM_BALANCE_YOY": "已赚保费余额同比",
+            "BANK_INTEREST_NI_YOY": "银行净利息收入同比",
+            "BANK_INTEREST_INCOME_YOY": "银行利息收入同比",
+            "BANK_INTEREST_EXPENSE_YOY": "银行利息支出同比",
+            "UNINSURANCE_CNI_YOY": "非保险业务净收入同比",
+            "UNINSURANCE_CI_YOY": "非保险业务收入同比",
+            "UNINSURANCE_CE_YOY": "非保险业务支出同比",
+            "FAIRVALUE_CHANGE_YOY": "公允价值变动损益同比",
+            "汇兑收益同比": "汇兑收益同比",  # 同上，英文字段应为"FOREIGN_EXCHANGE_GAIN_YOY"
+            "COMPENSATE_EXPENSE_YOY": "赔付支出同比",
+            "AMORTIZE_COMPENSATE_EXPENSE_YOY": "摊回赔付支出同比",
+            "EXTRACT_INSURANCE_RESERVE_YOY": "提取保险责任准备金同比",
+            "AMORTIZE_INSURANCE_RESERVE_YOY": "摊回保险责任准备金同比",
+            "AMORTIZE_REINSURE_EXPENSE_YOY": "摊回分保费用同比"
+
         }
 
 
@@ -1072,7 +1391,7 @@ def 利润表(code: str, report_dates: list = None, page_size: int = 200) -> pd.
         print(f"请求失败：{e}")
         return pd.DataFrame()
 
-def 资产负债表(code: str, report_dates: list = None, page_size: int = 5) -> pd.DataFrame:
+def 资产负债表(code: str, report_dates: list = None, page_size: int = 200) -> pd.DataFrame:
     """
     获取东方财富网指定股票的资产负债表数据，返回DataFrame。
 
@@ -1084,19 +1403,30 @@ def 资产负债表(code: str, report_dates: list = None, page_size: int = 5) ->
     返回:
         pd.DataFrame: 资产负债表数据，失败返回空DataFrame
     """
+    # 动态获取行业类型
+    industry_type = 获取行业类型(code)
+
+    # 构造 type 和 sty 的前缀
+    report_prefix = {
+        '保险': 'I',
+        '银行': 'B',
+        '证券': 'S',
+        '其他非银行金融':'S',
+    }.get(industry_type, 'G')  # 默认为G
+
     code = encode(code)
     base_url = "https://datacenter.eastmoney.com/securities/api/data/get"
 
     if report_dates is None:
-        # 默认近5期
-        report_dates = pd.date_range(end=pd.Timestamp.today(), periods=5, freq="QE").strftime("%Y-%m-%d").tolist()
-    # 构造 filter 字符串
-    report_dates_str = ",".join([f"'{d}'" for d in report_dates])
-    filter_str = f'(SECUCODE="{code}")(REPORT_DATE in ({report_dates_str}))'
+        filter_str = f'(SECUCODE="{code}")'
+    else:
+        # 构造 filter 字符串
+        report_dates_str = ",".join([f"'{d}'" for d in report_dates])
+        filter_str = f'(SECUCODE="{code}")(REPORT_DATE in ({report_dates_str}))'
 
     params = {
-        "type": "RPT_F10_FINANCE_GBALANCE",
-        "sty": "F10_FINANCE_GBALANCE",
+        "type": f"RPT_F10_FINANCE_{report_prefix}BALANCE",
+        "sty": f"F10_FINANCE_{report_prefix}BALANCE",
         "filter": filter_str,
         "p": 1,
         "ps": page_size,
@@ -1163,7 +1493,7 @@ def 资产负债表(code: str, report_dates: list = None, page_size: int = 5) ->
             'CONTRACT_ASSET': '合同资产',
             'CONTRACT_LIAB': '合同负债',
             'CONVERT_DIFF': '折算差额',
-            'CREDITOR_INVEST': '债权人投资',
+            'CREDITOR_INVEST': '债权投资',
             'CURRENT_ASSET_BALANCE': '流动资产合计',
             'CURRENT_ASSET_OTHER': '其他流动资产',
             'CURRENT_LIAB_BALANCE': '流动负债合计',
@@ -1273,7 +1603,7 @@ def 资产负债表(code: str, report_dates: list = None, page_size: int = 5) ->
             'TOTAL_ASSETS': '总资产',
             'TOTAL_CURRENT_ASSETS': '流动资产总额',
             'TOTAL_CURRENT_LIAB': '流动负债总额',
-            'TOTAL_EQUITY': '总权益',
+            'TOTAL_EQUITY': '净资产',
             'TOTAL_LIAB_EQUITY': '负债和权益总额',
             'TOTAL_LIABILITIES': '总负债',
             'TOTAL_NONCURRENT_ASSETS': '非流动资产总额',
@@ -1315,7 +1645,7 @@ def 资产负债表(code: str, report_dates: list = None, page_size: int = 5) ->
             'CONTRACT_ASSET_YOY': '合同资产同比增长',
             'CONTRACT_LIAB_YOY': '合同负债同比增长',
             'CONVERT_DIFF_YOY': '折算差额同比增长',
-            'CREDITOR_INVEST_YOY': '债权人投资同比增长',
+            'CREDITOR_INVEST_YOY': '债权投资同比增长',
             'CURRENT_ASSET_BALANCE_YOY': '流动资产合计同比增长',
             'CURRENT_ASSET_OTHER_YOY': '其他流动资产同比增长',
             'CURRENT_LIAB_BALANCE_YOY': '流动负债合计同比增长',
@@ -1425,7 +1755,7 @@ def 资产负债表(code: str, report_dates: list = None, page_size: int = 5) ->
             'TOTAL_ASSETS_YOY': '总资产同比增长',
             'TOTAL_CURRENT_ASSETS_YOY': '流动资产总额同比增长',
             'TOTAL_CURRENT_LIAB_YOY': '流动负债总额同比增长',
-            'TOTAL_EQUITY_YOY': '总权益同比增长',
+            'TOTAL_EQUITY_YOY': '净资产同比增长',
             'TOTAL_LIAB_EQUITY_YOY': '负债和权益总额同比增长',
             'TOTAL_LIABILITIES_YOY': '总负债同比增长',
             'TOTAL_NONCURRENT_ASSETS_YOY': '非流动资产总额同比增长',
@@ -1471,6 +1801,18 @@ def 现金流量表(code: str, report_dates: list = None, page_size: int = 5) ->
     返回:
         pd.DataFrame: 现金流量表数据，失败返回空DataFrame
     """
+    # 动态获取行业类型
+    industry_type = 获取行业类型(code)
+
+    # 构造 type 和 sty 的前缀
+    report_prefix = {
+        '保险': 'I',
+        '银行': 'B',
+        '证券': 'S',
+        '其他非银行金融':'S',
+    }.get(industry_type, 'G')  # 默认为G
+
+
     code = encode(code)
     base_url = "https://datacenter.eastmoney.com/securities/api/data/get"
 
@@ -1481,9 +1823,10 @@ def 现金流量表(code: str, report_dates: list = None, page_size: int = 5) ->
     report_dates_str = ",".join([f"'{d}'" for d in report_dates])
     filter_str = f'(SECUCODE="{code}")(REPORT_DATE in ({report_dates_str}))'
 
+
     params = {
-        "type": "RPT_F10_FINANCE_GCASHFLOW",
-        "sty": "APP_F10_GCASHFLOW",
+        "type": f"RPT_F10_FINANCE_{report_prefix}CASHFLOW",
+        "sty": f"APP_F10_{report_prefix}CASHFLOW",
         "filter": filter_str,
         "p": 1,
         "ps": page_size,
@@ -1793,6 +2136,17 @@ def 现金流量表_单季(code: str, report_dates: list = None, page_size: int 
     返回:
         pd.DataFrame: 单季现金流量表数据，失败返回空DataFrame
     """
+    # 动态获取行业类型
+    industry_type = 获取行业类型(code)
+
+    # 构造 type 和 sty 的前缀
+    report_prefix = {
+        '保险': 'I',
+        '银行': 'B',
+        '证券': 'S',
+        '其他非银行金融':'S',
+    }.get(industry_type, 'G')  # 默认为G
+
     code = encode(code)
     base_url = "https://datacenter.eastmoney.com/securities/api/data/get"
 
@@ -1804,8 +2158,8 @@ def 现金流量表_单季(code: str, report_dates: list = None, page_size: int 
     filter_str = f'(SECUCODE="{code}")(REPORT_DATE in ({report_dates_str}))'
 
     params = {
-        "type": "RPT_F10_FINANCE_GCASHFLOWQC",
-        "sty": "PC_F10_GCASHFLOWQC",
+        "type": f"RPT_F10_FINANCE_{report_prefix}CASHFLOWQC",
+        "sty": f"PC_F10_{report_prefix}CASHFLOWQC",
         "filter": filter_str,
         "p": 1,
         "ps": page_size,
@@ -2189,9 +2543,1859 @@ def 现金流量表_单季(code: str, report_dates: list = None, page_size: int 
         print(f"请求失败：{e}")
         return pd.DataFrame()
 
-if __name__ == "__main__":
-    code = '002415'
-    df =利润表_单季(code)
+def 控股参股(code: str, page_size: int = 200) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的控股、参股公司信息。
+
+    参数:
+        code (str): 股票代码（如 '002432'）
+        page_size (int): 返回条数，默认10
+
+    返回:
+        pd.DataFrame: 控股、参股公司信息，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Not)A;Brand";v="8", "Chromium";v="138", "Google Chrome";v="138"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_PUBLIC_OP_HOLDINGORG",
+        "columns": "SECUCODE,SECURITY_CODE,HOLD_ORG_NAME,REG_CAPITAL,ORG_HOLD_RATIO",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": 1,
+        "sortColumns": "ORG_RANK",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result_data = data.get("result", {}).get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                colmap = {
+                    'SECUCODE': '证券代码',
+                    'SECURITY_CODE': '股票代码',
+                    'HOLD_ORG_NAME': '控股参股机构名称',
+                    'REG_CAPITAL': '注册资本',
+                    'ORG_HOLD_RATIO': '持股比例'
+                }
+                df.rename(columns=colmap, inplace=True)
+                df = df[['控股参股机构名称', '注册资本', '持股比例']]
+                df["注册资本_元人民币"] = df["注册资本"].apply(parse_capital)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 分红融资概览(code: str, page_size: int = 50) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的分红融资概览信息。
+
+    参数:
+        code (str): 股票代码（如 '002401'）
+        page_size (int): 返回条数，默认50
+
+    返回:
+        pd.DataFrame: 分红融资概览数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_DIVIDENDNEW_PROFILE",
+        "columns": "ALL",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": "",
+        "sortColumns": "",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result_data = data.get("result", {}).get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                # 字段映射（可根据实际返回字段补充/调整）
+                # ...existing code...
+                colmap = {
+                    "SECUCODE": "证券代码",
+                    "SECURITY_CODE": "股票代码",
+                    "SECURITY_NAME_ABBR": "股票简称",
+                    "TOTAL_DIVIDEND": "累计分红总额",
+                    "TOTAL_RAISE_FUND": "累计融资总额",
+                    "DIVIDEND_NUM": "累计派现次数",
+                    "TOTAL_NUM": "累计融资次数",
+                    "DIVIDEND_RATIO": "股息率",
+                    "DIVIDEND_PAY_RATIO": "股息支付率",
+                    "DIVIDEND_FINANCE_RATIO": "派现融资比",
+                    "IPO_NUM": "IPO次数",
+                    "IPO_RAISE_FUND": "IPO融资额",
+                    "SEO_NUM": "增发次数",
+                    "SEO_RAISE_FUND": "增发融资额",
+                    "ALLOTMENT_NUM": "配股次数",
+                    "ALLOTMENT_RAISE_FUND": "配股融资额",
+                    "PREFERRED_NUM": "优先股次数",
+                    "PREFERRED_RAISE_FUND": "优先股融资额",
+                    "BOND_NUM": "可转债次数",
+                    "BOND_RAISE_FUND": "可转债融资额",
+                    "RF_NUM": "再融资次数",
+                    "RF_RAISE_FUND": "再融资总额",
+                    "DIVIDEND_RATIO_TTB": "分红率(TTB)",
+                    "TOTAL_DIVIDEND_A": "A股累计分红"
+                }
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 分红提示(code: str, page_size: int = 50) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的分红提示信息。
+
+    参数:
+        code (str): 股票代码（如 '002401'）
+        page_size (int): 返回条数，默认50
+
+    返回:
+        pd.DataFrame: 分红提示数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_DIVIDENDNEW_LITY",
+        "columns": "ALL",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": "",
+        "sortColumns": "",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result_data = data.get("result", {}).get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                # 字段映射（可根据实际返回字段补充/调整）
+                colmap = {
+                    "SECUCODE": "证券代码",
+                    "SECURITY_CODE": "股票代码",
+                    "SECURITY_NAME_ABBR": "股票简称",
+                    "DIVIDEND_LEVEL": "潜在派现概率",
+                    "SCORE": "分红评分",
+                    "REPORT_TYPE": "报告类型",
+                    "BASIC_EPS": "每股收益",
+                    "PER_UNASSIGN_PROFIT": "每股未分配利润",
+                    "PER_NETCASH_OPERATE": "每股经营现金流",
+                    "REPORT_YEAR_TYPE": "报告年度类型",
+                    "PER_DIVIDEND": "每股分红",
+                    "REPORT_MID_TYPE": "报告中期类型",
+                    "IS_DIVIDEND": "是否分红",
+                    "PUBLISH_INFO": "公告信息",
+                    "IMPL_PLAN_PROFILE": "实施方案简介",
+                    "IS_LXWFH": "是否连续未分红",
+                    "LXWFH_MARK": "连续未分红标记",
+                    "DIVIDEND_SUM_2Y": "近2年累计分红派现次数",
+                    "IS_LISTING_5Y": "是否上市5年",
+                    "DISCOUNT": "折价率",
+                    "LXWFH_NUM": "连续未分红年数",
+                    "DIVIDEND_SUM_5Y": "近5年累计分红派现次数"
+                }
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return
+
+def 分红明细(code: str, page_size: int = 100) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的分红明细信息。
+
+    参数:
+        code (str): 股票代码（如 '002401'）
+        page_size (int): 返回条数，默认10
+
+    返回:
+        pd.DataFrame: 分红明细数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_DIVIDEND_MAIN",
+        "columns": "ALL",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": -1,
+        "sortColumns": "NOTICE_DATE",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result_data = data.get("result", {}).get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                colmap = {
+                    'SECUCODE': '证券代码',
+                    'SECURITY_CODE': '股票代码',
+                    'SECURITY_NAME_ABBR': '股票简称',
+                    'NOTICE_DATE': '公告日期',
+                    'IMPL_PLAN_PROFILE': '实施方案简介',
+                    'ASSIGN_PROGRESS': '分红进度',
+                    'EQUITY_RECORD_DATE': '股权登记日',
+                    'EX_DIVIDEND_DATE': '除权除息日',
+                    'PAY_CASH_DATE': '派息日',
+                    'IS_UNASSIGN': '是否未分配',
+                    'REPORT_DATE': '报告期',
+                    'ASSIGN_OBJECT': '分红对象',
+                    'IMPL_PLAN_NEWPROFILE': '新实施方案简介',
+                    'NEW_PROFILE': '新方案摘要',
+                    'GMDECISION_NOTICE_DATE': '股东大会决议公告日',
+                    'INFO_CODE': '信息代码',
+                    'DAT_YAGGR': '股东大会日期',
+                    'TOTAL_DIVIDEND': '分红总额',
+                    'TOTAL_DIVIDEND_A': 'A股分红总额',
+                    'REPORT_TIME': '报告时间',
+                    'DAT_YAGGR_TODAY': '今日股东大会日期',
+                    'NOTICE_TODAY': '今日公告',
+                    'GMDECISION_TODAY': '今日股东大会决议',
+                    'DIRECTORSUPERVISOR_TODAY': '今日董事监事会',
+                    'EQUITY_TODAY': '今日股权登记',
+                    'EX_DIVIDEND_TODAY': '今日除权除息',
+                    'PAYCASH_TODAY': '今日派息',
+                    'IS_PAYCASH': '是否派息',
+                    'IS_EQUITY_RECENT': '是否近期股权登记',
+                    'LAST_TRADE_DATE': '最后交易日'
+                }
+                df.rename(columns=colmap, inplace=True)
+                # 删除所有值为0的列
+                df = df.iloc[:,:20]
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+
+def 历年分红融资(code: str, page_size: int = 100) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的历年分红融资信息。
+
+    参数:
+        code (str): 股票代码（如 '000725'）
+        page_size (int): 返回条数，默认6
+
+    返回:
+        pd.DataFrame: 历年分红融资数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_DIVIDEND_ALLCOMPRE",
+        "columns": "ALL",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": -1,
+        "sortColumns": "STATISTICS_YEAR",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        'SECUCODE': '证券代码',
+        'SECURITY_CODE': '股票代码',
+        'SECURITY_NAME_ABBR': '股票简称',
+        'STATISTICS_YEAR': '统计年度',
+        'TOTAL_DIVIDEND': '分红总额',
+        'SEO_NUM': '增发数量（股）',
+        'ALLOTMENT_NUM': '配股数量（股）',
+        'IPO_NUM': 'IPO数量（股）',
+        'TOTAL_DIVIDEND_REPO': '回购分红总额',
+        'REPO_AMT': '回购金额',
+        'TOTAL_DIVIDEND_HYA': '分红总额',
+        'TOTAL_DIVIDEND_HYAREPO': '回购+分红+再融资总额'
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result_data = data.get("result", {}).get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 增发明细(code: str, page_size: int = 100) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的融资明细信息。
+
+    参数:
+        code (str): 股票代码（如 '000725'）
+        page_size (int): 返回条数，默认100
+
+    返回:
+        pd.DataFrame: 融资明细数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_DIVIDEND_SEO",
+        "columns": "ALL",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": -1,
+        "sortColumns": "NOTICE_DATE",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        'SECUCODE': '证券代码',
+        'SECURITY_CODE': '股票代码',
+        'SECURITY_NAME_ABBR': '股票简称',
+        'NOTICE_DATE': '发行日期',
+        'ISSUE_NUM': '发行数量',
+        'NET_RAISE_FUNDS': '募集资金净额',
+        'ISSUE_PRICE': '发行价格',
+        'LISTING_STATE': '上市状态',
+        'ISSUE_WAY_EXPLAIN': '发行方式说明',
+        'REG_DATE': '核准日期',
+        'LISTING_DATE': '上市日期',
+        'RECEIVE_DATE': '到账日期',
+        'SEO_PURPOSE': '增发用途',
+        'TOTAL_RAISE_FUNDS': '募集资金总额'
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result = data.get("result", {})
+            if result is None:
+                print("返回数据为空")
+                return pd.DataFrame()
+            result_data = result.get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 发债明细(code: str, page_size: int = 100) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的发债明细信息。
+
+    参数:
+        code (str): 股票代码（如 '000725'）
+        page_size (int): 返回条数，默认100
+
+    返回:
+        pd.DataFrame: 发债明细数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_DIVIDEND_BOND",
+        "columns": "ALL",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": -1,
+        "sortColumns": "NOTICE_DATE",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        'SECUCODE': '证券代码',
+        'SECURITY_CODE': '股票代码',
+        'SECURITY_NAME_ABBR': '股票简称',
+        'BOND_COMBINE_CODE': '债券合并代码',
+        'BOND_NAME_ABBR': '债券简称',
+        'BOND_TYPE': '债券类型',
+        'BOND_TYPE_CODE': '债券类型代码',
+        'NOTICE_DATE': '公告日期',
+        'VALUE_DATE': '起息日',
+        'EXPIRE_DATE': '到期日',
+        'PAR_VALUE': '面值',
+        'ISSUE_PRICE': '发行价格',
+        'ISSUE_COUPON_IR': '票面利率',
+        'BOND_EXPIRE': '债券期限',
+        'ISSUE_SCALE': '发行规模',
+        'RESIDUAL_EXPIRE': '剩余期限',
+        'TRANSFER_START_DATE': '转股起始日',
+        'TRANSFER_END_DATE': '转股截止日',
+        'INITIAL_TRANSFER_PRICE': '初始转股价格',
+        'INITIAL_TRANSFER_RATIO': '初始转股比例',
+        'PURPOSE': '募集资金用途',
+        'LISTING_STATE': '上市状态',
+        'LISTING_DATE': '上市日期'
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result = data.get("result", {})
+            if result is None:
+                print("返回数据为空")
+                return pd.DataFrame()
+            result_data = result.get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 配股明细(code: str, page_size: int = 100) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的配股明细信息。
+
+    参数:
+        code (str): 股票代码（如 '000001'）
+        page_size (int): 返回条数，默认100
+
+    返回:
+        pd.DataFrame: 配股明细数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_DIVIDEND_ALLOTMENT",
+        "columns": "ALL",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": -1,
+        "sortColumns": "NOTICE_DATE",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        'SECUCODE': '证券代码',
+        'SECURITY_CODE': '股票代码',
+        'SECURITY_NAME_ABBR': '股票简称',
+        'NOTICE_DATE': '公告日期',
+        'ISSUE_NUM': '发行数量',
+        'TOTAL_RAISE_FUNDS': '募集资金总额',
+        'ISSUE_PRICE': '发行价格',
+        'EQUITY_RECORD_DATE': '股权登记日',
+        'EX_DIVIDEND_DATEE': '除权除息日',
+        'EVENT_EXPLAIN': '配股方案'
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result = data.get("result", {})
+            if result is None:
+                print("返回数据为空")
+                return pd.DataFrame()
+            result_data = result.get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 优先股明细(code: str, page_size: int = 100) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的优先股明细信息。
+
+    参数:
+        code (str): 股票代码（如 '000001'）
+        page_size (int): 返回条数，默认100
+
+    返回:
+        pd.DataFrame: 优先股明细数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_DIVIDEND_PRESHARES",
+        "columns": "ALL",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": -1,
+        "sortColumns": "START_DATE",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        'SECUCODE': '证券代码',
+        'SECURITY_CODE': '股票代码',
+        'SECURITY_NAME_ABBR': '股票简称',
+        'CORRE_SECUCODE': '相关证券代码',
+        'CORRE_SECURITY_CODE': '相关股票代码',
+        'CORRE_SECURITY_NAME': '相关股票简称',
+        'START_DATE': '发行起始日',
+        'TRANSFER_DATE': '开始转让日',
+        'ACTUAL_ISSUE_NUM': '实际发行数量',
+        'ACTUAL_RAISE_FUNDS': '实际募集资金',
+        'ISSUE_PRICE': '发行价格',
+        'COUPON_DIVIDEND_RATE': '票面利率',
+        'PURPOSE': '募集资金用途'
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result = data.get("result", {})
+            if result is None:
+                print("返回数据为空")
+                return pd.DataFrame()
+            result_data = result.get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 经营描述(code: str, page_size: int = 100) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的经营描述（经营分析/业务综述）。
+
+    参数:
+        code (str): 股票代码（如 '000001'）
+        page_size (int): 返回条数，默认1
+
+    返回:
+        pd.DataFrame: 经营描述数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_OP_BUSINESSANALYSIS",
+        "columns": (
+            "SECUCODE,SECURITY_CODE,REPORT_DATE,BUSINESS_REVIEW,"
+                    "REPORT_NAME,FUTURE_EXPECT"
+        ),
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": "",
+        "sortColumns": "",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        "SECUCODE": "证券代码",
+        "SECURITY_CODE": "股票代码",
+        "REPORT_DATE": "报告期",
+        "BUSINESS_REVIEW": "经营描述",
+        "FUTURE_EXPECT": "未来展望",
+        "REPORT_NAME": "报告期名称"
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result_data = data.get("result", {}).get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 营收构成(code: str, report_date: str = None, page_size: int = 200) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的营收构成（主营业务构成）信息。
+
+    参数:
+        code (str): 股票代码（如 '000001'）
+        report_date (str): 报告期（如 '2024-12-31'）
+        page_size (int): 返回条数，默认200
+
+    返回:
+        pd.DataFrame: 营收构成数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    if report_date is None:
+        filter_str = f'(SECUCODE="{code}")'
+    else:
+        # 构造 filter 字符串
+        report_dates_str = ",".join([f"'{d}'" for d in report_date])
+        filter_str = f'(SECUCODE="{code}")(REPORT_DATE in ({report_dates_str}))'
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_FN_MAINOP",
+        "columns": (
+            "SECUCODE,SECURITY_CODE,REPORT_DATE,MAINOP_TYPE,"
+            "ITEM_NAME,MAIN_BUSINESS_INCOME,MBI_RATIO,MAIN_BUSINESS_COST,"
+            "MBC_RATIO,MAIN_BUSINESS_RPOFIT,MBR_RATIO,GROSS_RPOFIT_RATIO,RANK"
+            ),
+
+        "quoteColumns": "",
+        "filter": filter_str,
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": "1,1",
+        "sortColumns": "MAINOP_TYPE,RANK",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        "SECUCODE": "证券代码",
+        "SECURITY_CODE": "股票代码",
+        "REPORT_DATE": "报告期",
+        "MAINOP_TYPE": "构成类型",
+        "ITEM_NAME": "项目名称",
+        "MAIN_BUSINESS_INCOME": "主营业务收入",
+        "MBI_RATIO": "主营业务收入占比",
+        "MAIN_BUSINESS_COST": "主营业务成本",
+        "MBC_RATIO": "主营业务成本占比",
+        "MAIN_BUSINESS_RPOFIT": "主营业务利润",
+        "MBR_RATIO": "主营业务利润占比",
+        "GROSS_RPOFIT_RATIO": "毛利率",
+        "RANK": "排序"
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result_data = data.get("result", {}).get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 股东人数(code: str, page_size: int = 12) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的股东人数信息。
+
+    参数:
+        code (str): 股票代码（如 '000001'）
+        page_size (int): 返回条数，默认8
+
+    返回:
+        pd.DataFrame: 股东人数数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_EH_HOLDERNUM",
+        #换不同的数据列
+        "columns": ("SECUCODE,SECURITY_CODE,END_DATE,HOLDER_TOTAL_NUM,"
+                "TOTAL_NUM_RATIO,AVG_FREE_SHARES,AVG_FREESHARES_RATIO,HOLD_FOCUS,"
+            "PRICE,AVG_HOLD_AMT,HOLD_RATIO_TOTAL,FREEHOLD_RATIO_TOTAL"
+            ),
+        #"columns": "ALL",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": -1,
+        "sortColumns": "END_DATE",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        "SECUCODE": "证券代码",
+        "SECURITY_CODE": "股票代码",
+        "END_DATE": "截止日期",
+        "HOLDER_TOTAL_NUM": "股东总人数",
+        "TOTAL_NUM_RATIO": "股东人数变动比例",
+        "AVG_FREE_SHARES": "户均流通股",
+        "AVG_FREESHARES_RATIO": "户均流通股变动比例",
+        "HOLD_FOCUS": "持股集中度",
+        "PRICE": "期末收盘价",
+        "AVG_HOLD_AMT": "户均持股市值",
+        "HOLD_RATIO_TOTAL": "持股总比例",
+        "FREEHOLD_RATIO_TOTAL": "流通持股总比例"
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result_data = data.get("result", {}).get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return
+
+def 实控人(code: str, page_size: int = 10) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的实际控制人信息。
+
+    参数:
+        code (str): 股票代码（如 '601012'）
+        page_size (int): 返回条数，默认10
+
+    返回:
+        pd.DataFrame: 实际控制人数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_EH_RELATION",
+        "columns": "SECUCODE,SECURITY_CODE,HOLDER_NAME,HOLD_RATIO",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")(RELATED_RELATION="实际控制人")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": "",
+        "sortColumns": "",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        "SECUCODE": "证券代码",
+        "SECURITY_CODE": "股票代码",
+        "HOLDER_NAME": "实际控制人名称",
+        "HOLD_RATIO": "持股比例"
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result = data.get("result", {})
+            if result is None:
+                print("返回数据为空")
+                return pd.DataFrame()
+            result_data = result.get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 十大股东持股变动(code: str, page_size: int = 100) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的十大股东持股变动信息。
+
+    参数:
+        code (str): 股票代码（如 '000333'）
+        page_size (int): 返回条数，默认100
+
+    返回:
+        pd.DataFrame: 十大股东持股变动数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_SHAREHOLDER_CHANGE",
+        "columns": "END_DATE,HOLDER_RANK,HOLDER_NAME,SHARES_TYPE,HOLD_NUM,HOLD_NUM_RATIO,HOLD_CHANGE,CHANGE_RATIO,CHANGE_REASON",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": "-1,1",
+        "sortColumns": "END_DATE,HOLDER_RANK",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        "END_DATE": "截止日期",
+        "HOLDER_RANK": "股东排名",
+        "HOLDER_NAME": "股东名称",
+        "SHARES_TYPE": "股份类型",
+        "HOLD_NUM": "持股数量",
+        "HOLD_NUM_RATIO": "持股比例",
+        "HOLD_CHANGE": "持股变动",
+        "CHANGE_RATIO": "变动比例",
+        "CHANGE_REASON": "变动原因"
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result = data.get("result", {})
+            if result is None:
+                print("返回数据为空")
+                return pd.DataFrame()
+            result_data = result.get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+
+def 限售股解禁(code: str, page_size: int = 200) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的限售股解禁信息。
+
+    参数:
+        code (str): 股票代码（如 '000333'）
+        page_size (int): 返回条数，默认200
+
+    返回:
+        pd.DataFrame: 限售股解禁数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPTA_APP_LIFTFUTURE",
+        "columns": "SECUCODE,SECURITY_CODE,LIFT_DATE,LIFT_NUM,TOTAL_SHARES_RATIO,UNLIMITED_A_SHARES_RATIO,LIFT_TYPE",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": 1,
+        "sortColumns": "LIFT_DATE",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        "SECUCODE": "证券代码",
+        "SECURITY_CODE": "股票代码",
+        "LIFT_DATE": "解禁日期",
+        "LIFT_NUM": "解禁数量",
+        "TOTAL_SHARES_RATIO": "占总股本比例",
+        "UNLIMITED_A_SHARES_RATIO": "占流通A股比例",
+        "LIFT_TYPE": "解禁类型"
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result = data.get("result", {})
+            if result is None:
+                print("返回数据为空")
+                return None
+            result_data = result.get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return
+
+def 十大流通股东(code: str, end_date: str = None) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的十大流通股东信息。
+
+    参数:
+        code (str): 股票代码（如 '000333'）
+        end_date (str): 截止日期（如 '2025-05-23'），可选
+        page_size (int): 返回条数，默认100
+
+    返回:
+        pd.DataFrame: 十大流通股东数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    # 构造 filter 字符串
+    if end_date:
+        filter_str = f'(SECUCODE="{code}")(END_DATE=\'{end_date}\')'
+    else:
+        filter_str = f'(SECUCODE="{code}")'
+
+    params = {
+        "reportName": "RPT_F10_EH_FREEHOLDERS",
+        "columns": "SECUCODE,SECURITY_CODE,END_DATE,HOLDER_RANK,HOLDER_NEW,HOLDER_NAME,HOLDER_TYPE,SHARES_TYPE,HOLD_NUM,FREE_HOLDNUM_RATIO,HOLD_NUM_CHANGE,CHANGE_RATIO",
+        "quoteColumns": "",
+        "filter": filter_str,
+        "pageNumber": 1,
+        "pageSize": "",
+        "sortTypes": 1,
+        "sortColumns": "HOLDER_RANK",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        "SECUCODE": "证券代码",
+        "SECURITY_CODE": "股票代码",
+        "END_DATE": "截止日期",
+        "HOLDER_RANK": "股东排名",
+        "HOLDER_NEW": "是否新进",
+        "HOLDER_NAME": "股东名称",
+        "HOLDER_TYPE": "股东类型",
+        "SHARES_TYPE": "股份类型",
+        "HOLD_NUM": "持股数量",
+        "FREE_HOLDNUM_RATIO": "流通股占比",
+        "HOLD_NUM_CHANGE": "持股变动",
+        "CHANGE_RATIO": "变动比例"
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result = data.get("result", {})
+            if result is None:
+                print("返回数据为空")
+                return pd.DataFrame()
+            result_data = result.get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return
+
+def 十大股东(code: str, end_date: str = None) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的十大股东信息。
+
+    参数:
+        code (str): 股票代码（如 '000333'）
+        end_date (str): 截止日期（如 '2025-05-23'），可选
+
+    返回:
+        pd.DataFrame: 十大股东数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "cache-control": "no-cache",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "pragma": "no-cache",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    # 构造 filter 字符串
+    if end_date:
+        filter_str = f'(SECUCODE="{code}")(END_DATE=\'{end_date}\')'
+    else:
+        filter_str = f'(SECUCODE="{code}")'
+
+    params = {
+        "reportName": "RPT_F10_EH_HOLDERS",
+        "columns": "ALL",
+        "quoteColumns": "",
+        "filter": filter_str,
+        "pageNumber": 1,
+        "pageSize": "",
+        "sortTypes": 1,
+        "sortColumns": "HOLDER_RANK",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        "SECUCODE": "证券代码",
+        "SECURITY_CODE": "股票代码",
+        "END_DATE": "截止日期",
+        "HOLDER_RANK": "股东排名",
+        "HOLDER_NEW": "是否新进",
+        "HOLDER_NAME": "股东名称",
+        "HOLDER_TYPE": "股东类型",
+        "SHARES_TYPE": "股份类型",
+        "HOLD_NUM": "持股数量",
+        "HOLD_NUM_RATIO": "持股比例",
+        "HOLD_NUM_CHANGE": "持股变动",
+        "CHANGE_RATIO": "变动比例"
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result = data.get("result", {})
+            if result is None:
+                print("返回数据为空")
+                return pd.DataFrame()
+            result_data = result.get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 实时行情(choice = '9'):
+    """
+    获取东方财富网实时行情数据并返回DataFrame
+    参数:
+        choice: str 选择市场
     
-    print(df)
-    print(df.columns.tolist())
+    返回:
+        pandas.DataFrame: 实时行情数据
+    """
+    market_map = {
+        '沪深京A股':'m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048',
+        '上证A股':'m:1+t:2,m:1+t:23',
+        '深证A股':'m:0+t:6,m:0+t:80',
+        '北证A股':'m:0+t:81+s:2048',
+        '新股':'m:0+f:8,m:1+f:8',
+        '创业板':'m:0+t:80',
+        '科创板':'m:1+t:23',
+        '风险警示股':'m:0+f:4,m:1+f:4',
+        '沪深300':'b:bk0500+f:!50'
+    }
+    if choice == '1':
+        market = market_map['沪深京A股']
+        pages = 287
+    elif choice == '2':
+        market = market_map['上证A股']
+        pages = 121
+    elif choice == '3':
+        market = market_map['深证A股']
+        pages = 153
+    elif choice == '4':
+        market = market_map['北证A股']
+        pages = 14
+    elif choice == '5':
+        market = market_map['新股']
+        pages = 5
+    elif choice == '6':
+        market = market_map['创业板']
+        pages = 71
+    elif choice == '7':
+        market = market_map['科创板']
+        pages = 30
+    elif choice == '8':
+        market = market_map['风险警示股']
+        pages = 9
+    elif choice == '9':
+        market = market_map['沪深300']
+        pages = 15
+    url = "https://push2.eastmoney.com/api/qt/clist/get"
+    headers = {
+        "Accept": "*/*",
+        "Accept-Encoding": "gzip, deflate, br, zstd",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "Host": "push2.eastmoney.com",
+        "Referer": "https://emweb.securities.eastmoney.com/",
+        "Sec-Ch-Ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+        "Sec-Ch-Ua-Mobile": "?0",
+        "Sec-Ch-Ua-Platform": '"Windows"',
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-site",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    }
+
+    temp = []
+
+    for page in range(1, pages + 1):
+        params = {
+            'np': '1',
+            'fltt': '1',
+            'invt': '2',
+            'fs': market,
+            'fields': 'f12,f14,f2,f4,f3,f5,f6,f7,f15,f18,f16,f17,f10,f8,f9,f23',
+            'fid': 'f3',
+            'pn': page,#页码
+            'pz': '20',
+            'po': '1',
+            'dect': '1',
+            'ut': 'fa5fd1943c7b386f172d6893dbfba10b',
+            'wbp2u': '|0|0|0|web',
+            '_': '1753255656969'
+        }
+        try:
+            response = requests.get(url, params=params, headers=headers, timeout=10)
+            response.raise_for_status()
+            json_data = response.json()
+            
+            # 提取数据
+            data = json_data.get("data", {}).get("diff", [])
+            if not data:
+                print("返回数据为空")
+                return pd.DataFrame()
+            
+            # 创建DataFrame
+            df = pd.DataFrame(data)
+            
+            # 字段映射（中英文对照）
+            colmap = {
+                'f12': '代码',
+                'f13': '市场',
+                'f14': '名称',
+                'f1': '代码类型',
+                'f2': '最新价',
+                'f4': '涨跌额',
+                'f3': '涨跌幅(%)',
+                'f152': '昨日收盘价',
+                'f5': '成交量(手)',
+                'f6': '成交额',
+                'f7': '振幅(%)',
+                'f15': '最高价',
+                'f18': '昨收盘价',
+                'f16': '最低价',
+                'f17': '今开盘价',
+                'f10': '量比',
+                'f8': '换手率(%)',
+                'f9': '市盈率(动态)',
+                'f23': '市净率'
+            }
+            
+            # 重命名列
+            df.rename(columns=colmap, inplace=True)
+            
+            # 选择需要的列（如果存在）
+            needed_columns = [col for col in colmap.values() if col in df.columns]
+            df = df[needed_columns]
+            #需要处理的列
+            coldiv = [
+                '涨跌幅(%)','最新价','涨跌额','振幅(%)',
+                '昨收盘价','今开盘价','最低价','最高价',
+                '市盈率(动态)','市净率','换手率(%)','量比'
+                ]
+            df[coldiv] = df[coldiv].apply(lambda col: pd.to_numeric(col, errors='coerce') / 100).round(2)
+            temp.append(df)
+            print('已经获得第{}页数据...'.format(page))
+            # 等待一个介于0.3到2秒之间的随机时间
+            delay = random.uniform(0.2, 2)  
+            time.sleep(delay)
+        
+        except requests.RequestException as e:
+            print(f"请求失败：{e}")
+            return pd.DataFrame()
+        except Exception as e:
+            print(f"发生异常：{e}")
+            return pd.DataFrame()
+    result = pd.concat(temp)
+    return result
+
+def 估值(code: str, indicator_type: int = 2, date_type: int = 4, page_size: int = 200) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的估值数据（如市盈率,市净率,市销率,市现率等）。
+    这个函数的作用最多用来制图，因为得不到每个交易日的数据。
+    参数:
+        code (str): 股票代码（如 '600895'）
+        indicator_type (int): 指标类型，默认1
+        1: 市盈率
+        2: 市净率
+        3: 市销率
+        4: 市现率
+        date_type (int): 日期类型，默认4
+        1.1年内
+        2.3年内
+        3.5年内
+        4.10年内
+        page_size (int): 返回条数，默认200
+
+    返回:
+        pd.DataFrame: 估值数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+    if indicator_type == 1:
+        typeg = "pe"
+    elif indicator_type == 2:
+        typeg = "pb"
+    elif indicator_type == 3:
+        typeg  = "ps"
+    elif indicator_type == 4:
+        typeg = "pcf"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Not)A;Brand";v="8", "Chromium";v="138", "Google Chrome";v="138"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_CUSTOM_DMSK_TREND",
+        "columns": "ALL",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")(INDICATORTYPE={indicator_type})(DATETYPE={date_type})',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": 1,
+        "sortColumns": "TRADE_DATE",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result_data = data.get("result", {}).get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                # 字段映射（可根据实际返回字段补充/调整）
+                colmap = {
+                    "SECUCODE": "证券代码",
+                    "SECURITY_CODE": "股票代码",
+                    "SECURITY_NAME_ABBR": "股票简称",
+                    "TRADE_DATE": "交易日期",
+                    "INDICATORTYPE": "指标类型",
+                    "INDICATOR_VALUE": typeg,
+                }
+                df.rename(columns=colmap, inplace=True)
+                df = df.drop(columns=['指标类型'])
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+def 股本变动(code: str, page_size: int = 500) -> pd.DataFrame:
+    """
+    获取东方财富网指定股票的股本变动明细信息。
+
+    参数:
+        code (str): 股票代码（如 '300059'）
+        page_size (int): 返回条数，默认500,数字设置大一些可以获得全部
+
+    返回:
+        pd.DataFrame: 股本变动明细数据，失败返回空DataFrame
+    """
+    code = encode(code)
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+
+    headers = {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "connection": "keep-alive",
+        "host": "datacenter.eastmoney.com",
+        "origin": "https://emweb.securities.eastmoney.com",
+        "referer": "https://emweb.securities.eastmoney.com/",
+        "sec-ch-ua": '"Not)A;Brand";v="8", "Chromium";v="138", "Google Chrome";v="138"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+    }
+
+    params = {
+        "reportName": "RPT_F10_EH_EQUITY",
+        "columns": (
+            "SECUCODE,SECURITY_CODE,END_DATE,TOTAL_SHARES,LIMITED_SHARES,"
+        "LIMITED_OTHARS,LIMITED_DOMESTIC_NATURAL,LIMITED_STATE_LEGAL,LIMITED_OVERSEAS_NOSTATE,"
+        "LIMITED_OVERSEAS_NATURAL,UNLIMITED_SHARES,LISTED_A_SHARES,B_FREE_SHARE,H_FREE_SHARE,"
+        "FREE_SHARES,LIMITED_A_SHARES,NON_FREE_SHARES,LIMITED_B_SHARES,OTHER_FREE_SHARES,"
+        "LIMITED_STATE_SHARES,LIMITED_DOMESTIC_NOSTATE,LOCK_SHARES,LIMITED_FOREIGN_SHARES,"
+        "LIMITED_H_SHARES,SPONSOR_SHARES,STATE_SPONSOR_SHARES,SPONSOR_SOCIAL_SHARES,RAISE_SHARES,"
+        "RAISE_STATE_SHARES,RAISE_DOMESTIC_SHARES,RAISE_OVERSEAS_SHARES,CHANGE_REASON",
+        ),
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": page_size,
+        "sortTypes": -1,
+        "sortColumns": "END_DATE",
+        "source": "HSF10",
+        "client": "PC",
+        "v": str(int(time.time() * 1000))
+    }
+
+    colmap = {
+        "SECUCODE": "证券代码",
+        "SECURITY_CODE": "股票代码",
+        "END_DATE": "日期",
+        "TOTAL_SHARES": "总股本",
+        "LIMITED_SHARES": "受限股份",
+        "LIMITED_OTHARS": "其他受限股份",
+        "LIMITED_DOMESTIC_NATURAL": "境内自然人受限股份",
+        "LIMITED_STATE_LEGAL": "国家及国有法人受限股份",
+        "LIMITED_OVERSEAS_NOSTATE": "境外非国有法人受限股份",
+        "LIMITED_OVERSEAS_NATURAL": "境外自然人受限股份",
+        "UNLIMITED_SHARES": "无限售流通股份",
+        "LISTED_A_SHARES": "A股流通股份",
+        "B_FREE_SHARE": "B股流通股份",
+        "H_FREE_SHARE": "H股流通股份",
+        "FREE_SHARES": "流通股份",
+        "LIMITED_A_SHARES": "A股受限股份",
+        "NON_FREE_SHARES": "非流通股份",
+        "LIMITED_B_SHARES": "B股受限股份",
+        "OTHER_FREE_SHARES": "其他流通股份",
+        "LIMITED_STATE_SHARES": "国家股受限股份",
+        "LIMITED_DOMESTIC_NOSTATE": "境内非国有法人受限股份",
+        "LOCK_SHARES": "锁定股份",
+        "LIMITED_FOREIGN_SHARES": "境外法人受限股份",
+        "LIMITED_H_SHARES": "H股受限股份",
+        "SPONSOR_SHARES": "发起人股份",
+        "STATE_SPONSOR_SHARES": "国家发起人股份",
+        "SPONSOR_SOCIAL_SHARES": "社会法人发起人股份",
+        "RAISE_SHARES": "募集法人股份",
+        "RAISE_STATE_SHARES": "国家募集法人股份",
+        "RAISE_DOMESTIC_SHARES": "境内募集法人股份",
+        "RAISE_OVERSEAS_SHARES": "境外募集法人股份",
+        "CHANGE_REASON": "变动原因"
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            result_data = data.get("result", {}).get("data", [])
+            if result_data:
+                df = pd.DataFrame(result_data)
+                df.rename(columns=colmap, inplace=True)
+                return df
+            else:
+                print("返回数据为空")
+                return pd.DataFrame()
+        else:
+            print(f"请求失败，状态码：{response.status_code}")
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"发生异常: {e}")
+        return pd.DataFrame()
+
+# if __name__ == "__main__":
+#     code = '000333'  # 示例股票代码
+#     # df = 分红明细(code)
+#     df = 日K线(code,指数=False)
+#     # df = 股本变动(code)
+#     # df = 实时行情()
+#     # df = df[['实施方案简介','报告期']]
+#     print(df.columns)
+
+# 可选择测试函数
+if __name__ == "__main__":
+    import sys
+    import inspect
+
+    # 获取当前模块中所有函数，排除前两个
+    funcs = [
+        (name, obj)
+        for i, (name, obj) in enumerate(inspect.getmembers(sys.modules[__name__], inspect.isfunction))
+        if i >= 2 and obj.__module__ == __name__
+    ]
+
+    print("请选择要调用的函数：")
+    for idx, (name, _) in enumerate(funcs):
+        print(f"{idx}: {name}")
+
+    try:
+        func_idx = int(input("输入函数编号: "))
+        code = input("请输入股票代码: ").strip()
+        func = funcs[func_idx][1]
+        # 判断函数参数数量
+        params = inspect.signature(func).parameters
+        if len(params) == 1:
+            df = func(code)
+        else:
+            # 只传code和默认参数
+            df = func(code)
+        print(df.head())
+    except Exception as e:
+        print(f"发生错误: {e}")
